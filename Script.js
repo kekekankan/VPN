@@ -1,5 +1,5 @@
 // =========================================================================
-// Clash Verge Rev 全局扩展脚本（适用于所有订阅）
+// Mihomo 三端通用全局扩展脚本（Clash Verge Rev / FlClash / Clash Mi）
 // 1. 自定义分流网址（纯文本编辑：直接增删或把域名剪切到另一个分组即可）
 //    - 修改分组后，路由规则 和 DNS 服务器会自动同步切换，无需改两处！
 //    - 默认写纯域名（如 "grok.com"）等价于 DOMAIN-SUFFIX（匹配主域名及子域名）
@@ -95,11 +95,13 @@ const CUSTOM_SITES = {
   ],
 };
 
-// 国内加密 DNS（强制直连出口）
-const DOMESTIC_DNS = [
-  "https://dns.alidns.com/dns-query#DIRECT",
-  "https://doh.pub/dns-query#DIRECT",
+// 国内加密 DNS（纯 IP DoH，免二次域名引导解析）
+const DOMESTIC_DNS_RAW = [
+  "https://223.5.5.5/dns-query",
+  "https://120.53.53.53/dns-query",
 ];
+// 用于 nameserver / nameserver-policy 时显式锁定 DIRECT 出口
+const DOMESTIC_DNS = DOMESTIC_DNS_RAW.map((u) => `${u}#DIRECT`);
 
 // 海外加密 DNS（纯 IP DoH 避免引导域名被污染；TCP 模式适配 udp:false 节点）
 function buildProxyDns(group) {
@@ -255,20 +257,20 @@ function main(config, profileName) {
     }
   }
 
-  // 2. 更新规则：置顶自定义规则，并在最终 GEOIP,CN,DIRECT 前插入 GEOSITE,cn,DIRECT
+  // 2. 更新规则：置顶自定义规则，并在最终 GEOIP,CN 前插入 GEOSITE,cn,DIRECT
   const existingRules = Array.isArray(config.rules) ? [...config.rules] : [];
   const hasGeositeCn = existingRules.some(
-    (r) => typeof r === "string" && r.trim().toUpperCase().startsWith("GEOSITE,CN,")
+    (r) => typeof r === "string" && /^GEOSITE\s*,\s*CN\s*,/i.test(r.trim())
   );
   if (!hasGeositeCn) {
     const geoipIdx = existingRules.findIndex(
-      (r) => typeof r === "string" && r.trim() === "GEOIP,CN,DIRECT"
+      (r) => typeof r === "string" && /^GEOIP\s*,\s*CN\s*,/i.test(r.trim())
     );
     if (geoipIdx !== -1) {
       existingRules.splice(geoipIdx, 0, "GEOSITE,cn,DIRECT");
     } else {
       const matchIdx = existingRules.findIndex(
-        (r) => typeof r === "string" && r.trim().startsWith("MATCH,")
+        (r) => typeof r === "string" && /^MATCH\s*,/i.test(r.trim())
       );
       if (matchIdx !== -1) {
         existingRules.splice(matchIdx, 0, "GEOSITE,cn,DIRECT");
@@ -277,9 +279,14 @@ function main(config, profileName) {
   }
   config.rules = [...prependRules, ...existingRules];
 
-  // 3. 过滤 fake-ip-filter 中与自定义代理域名冲突的项，避免 TUN 模式下提前本地解析
-  const rawFakeIpFilter = Array.isArray(config.dns && config.dns["fake-ip-filter"])
-    ? config.dns["fake-ip-filter"]
+  // 3. 补齐三端（含 iOS/iPadOS）必备项并过滤与自定义代理域名冲突的 fake-ip-filter 项
+  const requiredFakeIpFilter = [
+    "+.push.apple.com",
+    "time.*.apple.com",
+    "time-ios.apple.com",
+  ];
+  const baseFakeIpFilter = Array.isArray(config.dns && config.dns["fake-ip-filter"])
+    ? [...config.dns["fake-ip-filter"]]
     : [
         "*.lan",
         "*.local",
@@ -288,8 +295,17 @@ function main(config, profileName) {
         "ntp.*.com",
         "+.apt-agent.com",
       ];
+  const existingFilterLower = new Set(
+    baseFakeIpFilter.map((item) => String(item || "").trim().toLowerCase())
+  );
+  for (const item of requiredFakeIpFilter) {
+    if (!existingFilterLower.has(item.toLowerCase())) {
+      baseFakeIpFilter.push(item);
+      existingFilterLower.add(item.toLowerCase());
+    }
+  }
 
-  const fakeIpFilter = rawFakeIpFilter.filter((pattern) => {
+  const fakeIpFilter = baseFakeIpFilter.filter((pattern) => {
     const clean = String(pattern || "").toLowerCase().replace(/^(\*\.|\+\.)/, "");
     for (const d of proxyDomainSet) {
       if (clean === d || clean.endsWith(`.${d}`)) return false;
@@ -301,7 +317,7 @@ function main(config, profileName) {
   const prevDns = config.dns && typeof config.dns === "object" ? config.dns : {};
   config.dns = {
     enable: true,
-    listen: prevDns.listen || "127.0.0.1:7874",
+    ...(prevDns.listen ? { listen: prevDns.listen } : {}),
     ipv6: false,
     "prefer-h3": false,
     "use-hosts": true,
@@ -316,11 +332,12 @@ function main(config, profileName) {
       "119.29.29.29",
     ],
     "proxy-server-nameserver": [
-      ...DOMESTIC_DNS,
+      ...DOMESTIC_DNS_RAW,
       "223.5.5.5",
+      "119.29.29.29",
     ],
     "direct-nameserver": [
-      ...DOMESTIC_DNS,
+      ...DOMESTIC_DNS_RAW,
     ],
     "direct-nameserver-follow-policy": false,
     "nameserver-policy": {
